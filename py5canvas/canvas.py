@@ -1172,18 +1172,20 @@ class Canvas:
         - `style` (string): the name of a style ("normal", "italic", "bold",
         "bolditalic")
         """
-        if style == "bolditalic":
-            self.renderer.select_font_face(self._text_font, "bold", "italic")
-        if style == "normal":
-            self.renderer.select_font_face(self._text_font, "normal")
-        elif style == "italic":
-            self.renderer.select_font_face(self._text_font, "normal", "italic")
-        elif style == "bold":
-            self.renderer.select_font_face(self._text_font, "bold")
-        else:
+        styles = {
+            "normal": ("normal", "normal"),
+            "italic": ("italic", "normal"),
+            "bold": ("normal", "bold"),
+            "bolditalic": ("italic", "bold"),
+        }
+        if style not in styles:
             print(
                 f"font style ={style}= not recognised (choose from: normal, italic, bold, bolditalic)"
             )
+            return self
+        # NB: renderer.select_font_face expects (family, slant, weight)
+        slant, weight = styles[style]
+        self.renderer.select_font_face(self._text_font, slant, weight)
         return self
 
     def text_width(self, txt):
@@ -1912,10 +1914,19 @@ class Canvas:
         if w == 0 or h == 0:
             return
 
-        # Cairo expects degrees
+        # Cairo expects radians
         start, stop = (self._to_radians(start), self._to_radians(stop))
+        # Keep the requested sweep in (0, 2*pi]: a sweep that is an exact
+        # multiple of 2*pi (e.g. start=0, stop=TWO_PI) must still draw a full
+        # circle, and a 'stop' that precedes 'start' (e.g. HALF_PI to -HALF_PI)
+        # wraps forward
+        if abs(stop - start) < 1e-12:
+            return self
+        sweep = fmod(stop - start, 2 * np.pi)
+        if sweep <= 0:
+            sweep += 2 * np.pi
         start = mod2pi(start)
-        stop = mod2pi(stop)
+        stop = start + sweep
         save_mat = self.renderer.get_matrix()
         self.renderer.translate(x, y)
         self.renderer.scale(w / 2, h / 2)
@@ -2061,7 +2072,7 @@ class Canvas:
         if len(args) == 8:
             sx, sy, sw, sh, dx, dy, dw, dh = args
         else:
-            ValueError("Unspported number of arguments for copy")
+            raise ValueError("Unsupported number of arguments for copy")
         img = img[sy : sy + sh, sx : sx + sw]
         self.image(img, dx, dy, dw, dh)
         return self
