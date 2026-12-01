@@ -2075,6 +2075,8 @@ def main(path="", fps=0, inject=True, show_toolbar=False):
             if not point_in_canvas(pos):
                 return
             sketch.mouse_button = button
+            sketch.var_context["mouse_button"] = button
+            # print("Pressed", button)
             sketch._dragging = True
             sketch._clicked = True
             if check_callback("mouse_pressed"):
@@ -2088,6 +2090,8 @@ def main(path="", fps=0, inject=True, show_toolbar=False):
         elif action == glfw.RELEASE:
             # print('Mouse button released')
             sketch.mouse_button = button
+            sketch.var_context["mouse_button"] = button
+            # print("Released", button)
             sketch._dragging = False
             sketch._clicked = False
             if has_imgui() and imgui.get_io().want_capture_mouse:
