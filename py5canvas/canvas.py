@@ -443,6 +443,7 @@ def draw_states_properties(*names):
     "cur_fill",
     "cur_stroke",
     "cur_tint",
+    "_stroke_cap",
     "_stroke_join",
     "_text_halign",
     "_text_valign",
@@ -1140,27 +1141,30 @@ class Canvas:
                 try:
                     info = read_font_names(font)
                     face = create_cairo_font_face_for_file(font)
-                    # Only CairoRenderer supports set_font_face; SVG will ignore fine.
                     if hasattr(self.renderer, "set_font_face"):
                         self.renderer.set_font_face(face)
-                    self._text_font = f"{info['family']} {info['subfamily']}"
+                    # Store the face so that
+                    # push_style()/pop_style() can restore it
+                    self._text_font = face
                 except Exception as e:
                     print(f"Error loading font: {e}")
-                return
+                return self
             else:
                 self._text_font = font
                 self.renderer.select_font_face(font)
         else:
-            self._text_font = font.obj
-            if type(self._text_font) == str:
+            # A Font object (created with create_font) or a raw cairo font face
+            face = getattr(font, "obj", font)
+            self._text_font = face
+            if type(face) == str:
                 # "Toy" case of a System font selected by name
-                self.renderer.select_font_face(self._text_font)
+                self.renderer.select_font_face(face)
             else:
                 # Loaded font case
-                self.renderer.set_font_face(self._text_font)
-            if font.style is not None:
+                self.renderer.set_font_face(face)
+            if getattr(font, "style", None) is not None:
                 self.text_style(font.style)
-            if font.size is not None:
+            if getattr(font, "size", None) is not None:
                 self.text_size(font.size)
         return self
 
@@ -1178,6 +1182,13 @@ class Canvas:
             "bold": ("normal", "bold"),
             "bolditalic": ("italic", "bold"),
         }
+        if not isinstance(self._text_font, str):
+            # A font face loaded from file is active: cairo font faces cannot
+            # be restyled
+            print(
+                "text_style: current font was loaded from a file and cannot be restyled (ignoring)"
+            )
+            return self
         if style not in styles:
             print(
                 f"font style ={style}= not recognised (choose from: normal, italic, bold, bolditalic)"
@@ -1241,6 +1252,9 @@ class Canvas:
         """
         Restore the previously pushed drawing state
         """
+        if len(self.draw_states) <= 1:
+            print("pop_style(): no matching push_style() (ignoring)")
+            return self
         old = self.draw_states.pop()
         self.draw_states[-1].set(old)
 
@@ -1265,6 +1279,9 @@ class Canvas:
         """
         Restore the previously pushed drawing state and transformations
         """
+        if len(self.draw_states) <= 1:
+            print("pop(): no matching push() (ignoring)")
+            return self
         self.renderer.restore()
         old = self.draw_states.pop()
         self.draw_states[-1].set(old)
@@ -1511,11 +1528,8 @@ class Canvas:
             if pts.ndim != 2 or pts.shape[1] != 2:
                 raise ValueError("Each polyline must be an Nx2 array-like")
             tmp_shape.begin_contour()
-            for i, p in enumerate(pts):
-                if i == 0:
-                    tmp_shape.vertex(*p)
-                else:
-                    tmp_shape.vertex(*p)  # moves to first point, lines to others
+            for p in pts:
+                tmp_shape.vertex(*p)  # moves to first point, lines to others
             if close:
                 tmp_shape.end_contour(True)
             else:
@@ -1773,9 +1787,6 @@ class Canvas:
             w = w * 2
             h = h * 2
 
-        if w == 0 and h == 0:
-            return
-
         self.renderer.ellipse(center[0], center[1], w / 2, h / 2)
         self._fillstroke()
 
@@ -1881,6 +1892,31 @@ class Canvas:
         self.pop()
         return self
 
+    def _ellipse_arc(self, x, y, rx, ry, start, stop):
+        """Append an elliptical arc to the current path as a sequence of cubic
+        Bézier segments, in the current user space. Unlike drawing through a
+        translate/scale transform + arc, this keeps gradient fills aligned
+        with canvas coordinates."""
+        sweep = stop - start
+        n_seg = max(1, int(np.ceil(sweep / (np.pi / 2))))
+        d = sweep / n_seg
+        # Bezier control point offset for an arc of sweep 'd'
+        k = 4.0 / 3.0 * np.tan(d / 4.0)
+        for i in range(n_seg):
+            a0 = start + i * d
+            a1 = a0 + d
+            p0x, p0y = x + rx * np.cos(a0), y + ry * np.sin(a0)
+            p1x, p1y = x + rx * np.cos(a1), y + ry * np.sin(a1)
+            # Tangent at angle a is (-sin(a), cos(a)) scaled by (rx, ry)
+            self.renderer.curve_to(
+                p0x - k * rx * np.sin(a0),
+                p0y + k * ry * np.cos(a0),
+                p1x + k * rx * np.sin(a1),
+                p1y - k * ry * np.cos(a1),
+                p1x,
+                p1y,
+            )
+
     def arc(self, *args):
         """Draw an elliptical arc, given the center of the ellipse `x, y`
         the size of the ellipse `w, h` and the initial and final angles
@@ -1897,7 +1933,7 @@ class Canvas:
 
         """
         # Check if we specified a mode
-        if type(args[-1]) == str:
+        if isinstance(args[-1], str):
             mode = args[-1].lower()
             args = args[:-1]
         else:
@@ -1927,26 +1963,35 @@ class Canvas:
             sweep += 2 * np.pi
         start = mod2pi(start)
         stop = start + sweep
-        save_mat = self.renderer.get_matrix()
-        self.renderer.translate(x, y)
-        self.renderer.scale(w / 2, h / 2)
+        # Draw as Bezier segments in canvas coordinates (no scaled transform),
+        # so gradient fills stay aligned and stroke widths stay uniform
+        rx = w / 2.0
+        ry = h / 2.0
+        start_x = x + rx * np.cos(start)
+        start_y = y + ry * np.sin(start)
         if self.cur_fill is not None:
             self._setfill()
             self.renderer.new_sub_path()
-            if mode != "chord":
-                self.renderer.move_to(0, 0)
-            self.renderer.arc(0, 0, 1, start, stop)
+            if mode == "pie":
+                # Only the pie fill includes the center, OPEN/CHORD fill as a
+                # chord (filling auto-closes the path from end to start)
+                self.renderer.move_to(x, y)
+                self.renderer.line_to(start_x, start_y)
+            else:
+                self.renderer.move_to(start_x, start_y)
+            self._ellipse_arc(x, y, rx, ry, start, stop)
             self.renderer.fill()
         if self.cur_stroke is not None:
             self.renderer.set_stroke(self.cur_stroke)
             self.renderer.new_sub_path()
             if mode == "pie":
-                self.renderer.move_to(0, 0)
-            self.renderer.arc(0, 0, 1, start, stop)
+                self.renderer.move_to(x, y)
+                self.renderer.line_to(start_x, start_y)
+            else:
+                self.renderer.move_to(start_x, start_y)
+            self._ellipse_arc(x, y, rx, ry, start, stop)
             if mode != "open":
                 self.renderer.close_path()
-        self.renderer.set_matrix(save_mat)
-        if self.cur_stroke is not None:
             self.renderer.stroke()
         return self
 
@@ -2137,7 +2182,6 @@ class Canvas:
         if straight_alpha and img[:, :, 3].min() < 255:
             a = img[:, :, 3].astype(np.float32)[:, :, None]
             rgb = img[:, :, :3].astype(np.float32)
-            old_rgb = np.array(rgb)
             img[:, :, :3] = np.clip(
                 np.rint(rgb * 255.0 / np.maximum(a, 1.0)), 0, 255
             ).astype(np.uint8)
@@ -2223,12 +2267,17 @@ class Canvas:
         The file format depends on the file extension.
         Supported file formats/extensions are `.svg`,`.pdf` (both vector) and `.png` (raster).
         """
-        if ".svg" in path:
+        ext = os.path.splitext(path)[1].lower()
+        if ext == ".svg":
             self.save_svg(path)
-        elif ".pdf" in path:
+        elif ext == ".pdf":
             self.save_pdf(path)
-        elif ".png" in path:
+        elif ext == ".png":
             self.save_image(path)
+        else:
+            print(
+                f"save: unsupported file extension ={ext}= (choose from: .svg, .pdf, .png)"
+            )
 
     def show(self, size=None, resample="bicubic"):
         """Display the canvas in a notebook"""
@@ -2403,7 +2452,7 @@ class Canvas:
         if isinstance(self.renderer, rend.SVGRenderer):
             raise NotImplementedError("SVG renderer does not support image yet")
         if isinstance(img, Canvas):
-            if isinstance(img, rend.SVGRenderer):
+            if isinstance(img.renderer, rend.SVGRenderer):
                 raise NotImplementedError("SVG renderer does not support image yet")
             img = img.renderer._ctx.surface
         else:
@@ -2855,7 +2904,8 @@ def hsv_to_rgb(hsva):
     if s == 0.0:
         r = g = b = v
     else:
-        h = fmod(h, 1) / (60.0 / 360.0)
+        # NB: % (not fmod) so that negative hues wrap correctly
+        h = (h % 1.0) / (60.0 / 360.0)
         i = int(h)
         f = h - i
         p = v * (1.0 - s)
@@ -2970,19 +3020,15 @@ def is_compound(S):
     a polyline is represented as a list of points, or a numpy array with as many rows as points"""
     if type(S) != list:
         return False
-    if type(S) == list:  # [0])==list:
-        if not S:
-            return True
-        for P in S:
-            try:
-                if is_number(P[0]):
-                    return False
-            except IndexError:
-                pass
+    if not S:
         return True
-    if type(S[0]) == np.ndarray and len(S[0].shape) > 1:
-        return True
-    return False
+    for P in S:
+        try:
+            if is_number(P[0]):
+                return False
+        except IndexError:
+            pass
+    return True
 
 
 # Code adapted from https://www.cairographics.org/cookbook/freetypepython/
@@ -3129,39 +3175,6 @@ def create_cairo_font_face_for_file(filename, faceindex=0, loadoptions=0):
     # get back Cairo font face as a Python object
     face = cairo_ctx.get_font_face()
     return face
-
-
-# Get font family name for file
-# https://chatgpt.com/share/68a9d497-6b9c-8005-bff1-61a45501b1d9
-
-# Preferred order for name records:
-# 1) Windows/Unicode (platform 3) English (lang 0x0409) if available
-# 2) Any Windows/Unicode
-# 3) macOS Roman (platform 1) English (lang 0)
-# 4) Any other non-empty record
-PREFS = [
-    (3, None, None, 0x0409),  # Win, any enc, English
-    (3, None, None, None),  # Win, any lang
-    (1, 0, None, 0),  # Mac Roman, English
-    (None, None, None, None),
-]
-
-
-def _pick_name(name_table, name_id):
-    # Try preferred platform/encoding/lang combos first
-    for plat, enc, lang, lid in PREFS:
-        rec = name_table.getName(name_id, plat, enc, lid)
-        if rec:
-            s = rec.toUnicode().strip()
-            if s:
-                return s
-    # Last resort: first non-empty record of this nameID
-    for rec in name_table.names:
-        if rec.nameID == name_id:
-            s = rec.toUnicode().strip()
-            if s:
-                return s
-    return None
 
 
 # def read_font_names(path):

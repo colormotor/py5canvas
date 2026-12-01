@@ -116,7 +116,7 @@ class Renderer:
         self.fill()  # default: no preserve, will be overridden by Cairo
 
     def stroke_preserve(self):
-        stroke()
+        self.stroke()
 
     def get_line_width(self):
         pass
